@@ -216,7 +216,7 @@ if command -v rsync >/dev/null 2>&1; then
         --exclude='*.tar.gz' \
         --exclude='*.obj' \
         --exclude='*.exe' \
-        --exclude='*.env' \
+        --exclude='*ssh-build*.env' \
         "$REPO_ROOT/" "$REMOTE_USER@$HOST:$REMOTE_DIR/"
 else
     log_info "rsync not found locally; syncing via scp..."

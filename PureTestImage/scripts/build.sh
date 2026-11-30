@@ -127,6 +127,7 @@ SOURCES
         sed -i 's/^# *\(ru_RU.UTF-8 UTF-8\)/\1/' /etc/locale.gen 2>/dev/null || true
         sed -i 's/^# *\(en_US.UTF-8 UTF-8\)/\1/' /etc/locale.gen 2>/dev/null || true
         locale-gen || true
+        update-locale LANG=ru_RU.UTF-8 LC_ALL=ru_RU.UTF-8 2>/dev/null || true
     fi
 
     # Modern Linux kernel (6.12+ LTS from backports) + cpupower for Zen 5 (Family 1Ah) & modern hardware

@@ -36,13 +36,15 @@ AO_LEVEL="${AO_LEVEL:-O2}"   # Default AO level: O0, O1, O2, O3, Ofast, Os, all
 FLAGS="${FLAGS:--O2 -march=native}"
 CURRENT_TEST_FLAGS=""
 export TERM="${TERM:-linux}"
-export LANG="${LANG:-en_US.UTF-8}"
-export LC_ALL="${LC_ALL:-en_US.UTF-8}"
+export LANG="${LANG:-ru_RU.UTF-8}"
+export LC_ALL="${LC_ALL:-ru_RU.UTF-8}"
 
 # Ensure virtual console is in UTF-8 mode and load Cyrillic font
 printf '\033%%G' > /dev/tty1 2>/dev/null || true
-command -v setupcon >/dev/null 2>&1 && setupcon --force 2>/dev/null || true
-command -v setfont >/dev/null 2>&1 && (setfont UniCyr_8x16 2>/dev/null || setfont cyr-sun16 2>/dev/null || true)
+command -v kbd_mode >/dev/null 2>&1 && kbd_mode -u >/dev/null 2>&1 || true
+command -v unicode_start >/dev/null 2>&1 && unicode_start /usr/share/consolefonts/CyrSlav-Fixed16.psf.gz 2>/dev/null || true
+command -v setfont >/dev/null 2>&1 && (setfont -C /dev/tty1 /usr/share/consolefonts/CyrSlav-Fixed16.psf.gz 2>/dev/null || setfont -C /dev/tty1 CyrSlav-Fixed16 2>/dev/null || setfont CyrSlav-Fixed16 2>/dev/null || true)
+command -v setupcon >/dev/null 2>&1 && setupcon -f --force 2>/dev/null || true
 
 # ---------------------------------------------------------------- machine id
 # Read raw DMI product name and sanitize against FAT32-illegal characters (/\:*?"<>|)
@@ -50,7 +52,14 @@ RAW_MACHINE=$(cat /sys/class/dmi/id/product_name 2>/dev/null || echo unknown)
 MACHINE=$(echo "$RAW_MACHINE" | tr -c 'a-zA-Z0-9._-' '_' | sed 's/^_//; s/_$//')
 [ -z "$MACHINE" ] && MACHINE="unknown"
 
-CPUS=$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1)
+LOGICAL_THREADS=$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1)
+PHYSICAL_CORES=$(grep -E '^(core id|physical id)' /proc/cpuinfo 2>/dev/null | paste - - | sort -u | wc -l 2>/dev/null || echo 1)
+if [ "$PHYSICAL_CORES" -le 0 ]; then
+    PHYSICAL_CORES=$(grep -m1 'cpu cores' /proc/cpuinfo 2>/dev/null | awk '{print $4}' || echo "$LOGICAL_THREADS")
+fi
+[ "$PHYSICAL_CORES" -le 0 ] && PHYSICAL_CORES=1
+CPUS="$LOGICAL_THREADS"
+SECOND_CPU="${SECOND_CPU:-}"
 CPU=$(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | sed 's/.*: *//' || echo unknown)
 MEM=$(awk '/^MemTotal:/ {print int($2/1024)" MiB"}' /proc/meminfo 2>/dev/null || echo unknown)
 
@@ -60,7 +69,7 @@ log "=========================================================="
 log "PureTestImage Harness Starting"
 log "Timestamp: $(date -u +'%Y-%m-%d %H:%M:%SZ' 2>/dev/null || date)"
 log "Terminal : $(tty 2>/dev/null || echo 'non-tty')"
-log "Machine  : $MACHINE ($RAW_MACHINE) | $CPUS cores ($CPU) | $MEM RAM"
+log "Machine  : $MACHINE ($RAW_MACHINE) | $PHYSICAL_CORES cores, $LOGICAL_THREADS threads ($CPU) | $MEM RAM"
 log "=========================================================="
 
 # ----------------------------------------------------------- cpu governor
@@ -155,6 +164,78 @@ is_lab_test() { # $1 = test dir path or test name
         dir="$TESTSDIR/$1"
     fi
     [ -d "$dir" ] && [ -f "$dir/base.cpp" ] && [ -f "$dir/opt.cpp" ] && [ -f "$dir/inputs.txt" ]
+}
+
+# ------------------------------------------------------------- Multithreading helpers
+is_multithreaded_test() { # $1 = test dir path or test name
+    local dir="$1"
+    if [ ! -d "$dir" ] && [ -d "$TESTSDIR/$1" ]; then
+        dir="$TESTSDIR/$1"
+    fi
+    [ ! -d "$dir" ] && return 1
+    [ -f "$dir/threads.txt" ] && return 0
+    if [ -f "$dir/build.flags" ]; then
+        grep -q -E '(-fopenmp|-pthread)' "$dir/build.flags" 2>/dev/null && return 0
+    fi
+    for f in "$dir"/*.cpp "$dir"/*.cc "$dir"/*.cxx "$dir"/*.c; do
+        if [ -f "$f" ]; then
+            grep -q -E '(#include *<omp\.h>|#include *<thread>|#pragma *omp|pthread_create)' "$f" 2>/dev/null && return 0
+        fi
+    done
+    return 1
+}
+
+parse_cpu_specs() { # $1 = spec string (e.g. "6:12", "6 12", "6c 12t")
+    local spec="${1:-}"
+    local nums=($(echo "$spec" | grep -oE '[0-9]+' || true))
+    if [ ${#nums[@]} -ge 2 ]; then
+        echo "${nums[0]} ${nums[1]}"
+    elif [ ${#nums[@]} -eq 1 ]; then
+        echo "${nums[0]} ${nums[0]}"
+    fi
+}
+
+calculate_thread_grid() { # $1 = c1, $2 = t1, $3 = second_cpu_spec
+    local c1="${1:-$PHYSICAL_CORES}"
+    local t1="${2:-$LOGICAL_THREADS}"
+    local sec_spec="${3:-${SECOND_CPU:-}}"
+
+    local c2="" t2=""
+    if [ -n "$sec_spec" ]; then
+        read -r c2 t2 <<< "$(parse_cpu_specs "$sec_spec")"
+    fi
+
+    local -A seen=()
+    local pts=(1 2)
+    local max_c="$c1"
+    [ -n "$c2" ] && [ "$c2" -gt "$max_c" ] && max_c="$c2"
+
+    local p=2
+    while [ "$p" -le "$max_c" ]; do
+        pts+=("$p")
+        p=$((p * 2))
+    done
+
+    pts+=("$c1" "$t1" $((2 * t1)))
+
+    if [ -n "$c2" ] && [ -n "$t2" ] && [ "$c2" -gt 0 ] && [ "$t2" -gt 0 ]; then
+        local max_t="$t1"
+        [ "$t2" -gt "$max_t" ] && max_t="$t2"
+        pts+=("$c2" "$t2" $((2 * t2)) $((4 * max_t)))
+    else
+        pts+=($((4 * t1)))
+    fi
+
+    local unique=()
+    for pt in "${pts[@]}"; do
+        if [ "$pt" -gt 0 ] && [ -z "${seen[$pt]:-}" ]; then
+            seen[$pt]=1
+            unique+=("$pt")
+        fi
+    done
+
+    local sorted=($(printf "%s\n" "${unique[@]}" | sort -n))
+    echo "${sorted[*]}"
 }
 
 # ------------------------------------------------------------------ AO (Optimization)
@@ -490,6 +571,188 @@ run_test_all_ao() { # $1 = test name
     return 0
 }
 
+# -------------------------------------------------------- thread scaling benchmark
+run_thread_benchmark() { # $1 = test name, $2 = optional resdir
+    local name="$1"
+    local lab_resdir="${2:-}"
+    have_test "$name" || { log "no such test: $name"; return 1; }
+    local srcdir="$TESTSDIR/$name"
+
+    local work_opt="/tmp/lab_${name}_opt_O2"
+    if [ ! -x "$work_opt/bin" ]; then
+        mkdir -p "$work_opt"
+        log "Компиляция '$name' для исследования масштабируемости (O2 + OpenMP)..."
+        local flags="-O2 -march=native"
+        if [ -f "$srcdir/build.flags" ]; then
+            flags="$flags $(cat "$srcdir/build.flags")"
+        else
+            flags="$flags -fopenmp -pthread"
+        fi
+        local src_file="$srcdir/opt.cpp"
+        [ ! -f "$src_file" ] && src_file=$(ls "$srcdir"/*.cpp "$srcdir"/*.cc "$srcdir"/*.c 2>/dev/null | head -1)
+        if [ -z "$src_file" ] || [ ! -f "$src_file" ]; then
+            log "Ошибка: исходный код в '$srcdir' не найден"
+            return 1
+        fi
+        # shellcheck disable=SC2086
+        g++ -I/usr/local/include -I"$srcdir" $flags -o "$work_opt/bin" "$src_file" -lm > "$work_opt/build.log" 2>&1
+        if [ $? -ne 0 ]; then
+            log "Ошибка компиляции '$name':"
+            cat "$work_opt/build.log"
+            return 1
+        fi
+    fi
+
+    # Determine input N
+    local thread_n=""
+    [ -f "$srcdir/threads_n.txt" ] && thread_n=$(head -1 "$srcdir/threads_n.txt" | tr -d ' \r\n')
+    if [ -z "$thread_n" ]; then
+        if [ -f "$srcdir/inputs.txt" ]; then
+            local last_input
+            last_input=$(tail -n 1 "$srcdir/inputs.txt" 2>/dev/null | sed 's/\r$//; s/[[:space:]]*#.*$//')
+            local parts=($last_input)
+            if [ ${#parts[@]} -ge 2 ]; then
+                thread_n="${parts[1]}"
+            elif [ ${#parts[@]} -eq 1 ]; then
+                thread_n="${parts[0]}"
+            fi
+        fi
+        [ -z "$thread_n" ] && thread_n="500000000"
+    fi
+
+    # Prompt for 2nd CPU if unset and interactive
+    if [ -z "$SECOND_CPU" ] && [ -t 0 ]; then
+        echo
+        echo "=========================================================="
+        echo "НАСТРОЙКА СЕТКИ ПОТОКОВ (Сравнение двух процессоров)"
+        echo "Текущий CPU1: $PHYSICAL_CORES ядер, $LOGICAL_THREADS потоков ($CPU)"
+        printf "Введите параметры CPU2 (ядра:потоки, напр. 6:12) или Enter для только CPU1: "
+        read -r user_sec
+        if [ -n "$user_sec" ]; then
+            local parsed_sec
+            parsed_sec=$(parse_cpu_specs "$user_sec")
+            if [ -n "$parsed_sec" ]; then
+                read -r c2_val t2_val <<< "$parsed_sec"
+                SECOND_CPU="${c2_val}:${t2_val}"
+                echo "$SECOND_CPU" > "$DATADIR/second_cpu.txt" 2>/dev/null || true
+                log "Второй процессор сохранен: $SECOND_CPU"
+            fi
+        fi
+    fi
+
+    local thread_list=()
+    if [ -f "$srcdir/threads.txt" ]; then
+        while IFS= read -r line || [ -n "$line" ]; do
+            line=$(echo "$line" | sed 's/\r$//; s/[[:space:]]*#.*$//; /^[[:space:]]*$/d')
+            [ -n "$line" ] && thread_list+=("$line")
+        done < "$srcdir/threads.txt"
+    else
+        thread_list=($(calculate_thread_grid "$PHYSICAL_CORES" "$LOGICAL_THREADS" "${SECOND_CPU:-}"))
+    fi
+
+    local sec_c="" sec_t=""
+    if [ -n "${SECOND_CPU:-}" ]; then
+        read -r sec_c sec_t <<< "$(parse_cpu_specs "$SECOND_CPU")"
+    fi
+
+    echo
+    log "Running multithreaded scaling benchmark for: $name (binary: opt_O2)"
+    log "Текущий CPU1 : $PHYSICAL_CORES ядер, $LOGICAL_THREADS потоков ($CPU)"
+    if [ -n "$sec_c" ]; then
+        log "Второй CPU2  : $sec_c ядер, $sec_t потоков"
+    fi
+    log "Сетка тестов : ${thread_list[*]}"
+    log "Параметр N   : $thread_n"
+
+    local t1_time=""
+    local thread_rows_tsv=()
+    local thread_rows_txt=()
+
+    for t in "${thread_list[@]}"; do
+        rm -f "$work_opt/.time" "$work_opt/run.out" "$work_opt/run.err"
+        local run_stdin
+        run_stdin=$(printf "%s\n%s\n" "$thread_n" "$t")
+
+        OMP_NUM_THREADS="$t" printf "%s" "$run_stdin" | /usr/bin/time -f "%e" -o "$work_opt/.time" timeout "$TIMEOUT" "$work_opt/bin" > "$work_opt/run.out" 2> "$work_opt/run.err"
+
+        local t_val
+        t_val=$(grep -i "Затраченное время:" "$work_opt/run.out" 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1)
+        [ -z "$t_val" ] && t_val=$(cat "$work_opt/.time" 2>/dev/null | tr -d ' \r\n')
+        [ -z "$t_val" ] && t_val="-"
+
+        if [ "$t" -eq 1 ] && [ "$t_val" != "-" ]; then
+            t1_time="$t_val"
+        fi
+
+        local speedup="-"
+        local eff="-"
+        if [ "$t_val" != "-" ] && [ -n "$t1_time" ] && [ "$t1_time" != "-" ]; then
+            read -r speedup eff <<< $(awk -v t1="$t1_time" -v tt="$t_val" -v th="$t" 'BEGIN {
+                if (tt > 0 && t1 > 0) {
+                    s = t1 / tt;
+                    e = (s / th) * 100.0;
+                    printf "%.2f\t%.1f%%", s, e;
+                } else {
+                    print "-\t-";
+                }
+            }')
+        fi
+
+        thread_rows_tsv+=("$t	$t_val	$speedup	$eff")
+        thread_rows_txt+=("$(printf "%-12s | %-16s | %-16s | %-14s" "$t" "${t_val}с" "${speedup}x" "$eff")")
+        log "   [threads: $t] time=${t_val}s, speedup=${speedup}x, efficiency=${eff}"
+    done
+
+    if [ -z "$lab_resdir" ]; then
+        local now
+        now=$(date -u +%Y%m%d-%H%M%S 2>/dev/null || date +%s)
+        lab_resdir="$RESULTSDIR/$MACHINE/${name}-threads-${now}"
+        mkdir -p "$lab_resdir"
+    fi
+
+    local thr_tsv="$lab_resdir/threads_table.tsv"
+    local thr_txt="$lab_resdir/threads_table.txt"
+
+    {
+        printf "Число потоков (T)\tВремя t(T), сек.\tУскорение S (t1/tT)\tЭффективность E (S/T, %%%%)\n"
+        for r in "${thread_rows_tsv[@]}"; do
+            echo "$r"
+        done
+    } > "$thr_tsv"
+
+    {
+        echo "=================================================================================================="
+        echo "ТАБЛИЦА 3. ИССЛЕДОВАНИЕ МАСШТАБИРУЕМОСТИ ОТ КОЛИЧЕСТВА ПОТОКОВ: $name"
+        echo "Параметр N         : $thread_n (уровень оптимизации: O2)"
+        echo "Текущий CPU (CPU1) : $MACHINE ($PHYSICAL_CORES ядер, $LOGICAL_THREADS потоков, $CPU)"
+        if [ -n "${SECOND_CPU:-}" ]; then
+            echo "Второй CPU (CPU2)  : $sec_c ядер, $sec_t потоков"
+        fi
+        echo "Сетка потоков      : ${thread_list[*]}"
+        echo "Timestamp          : $(date -u +'%Y-%m-%d %H:%M:%SZ' 2>/dev/null || date)"
+        echo "--------------------------------------------------------------------------------------------------"
+        printf "%-12s | %-16s | %-16s | %-14s\n" "Потоки (T)" "Время t(T)" "Ускорение S" "Эффективность"
+        echo "--------------------------------------------------------------------------------------------------"
+        for line in "${thread_rows_txt[@]}"; do
+            echo "$line"
+        done
+        echo "=================================================================================================="
+    } > "$thr_txt"
+
+    mkdir -p "$DATADIR/results"
+    cp "$thr_tsv" "$DATADIR/results/${name}_threads.tsv" 2>/dev/null || true
+    cp "$thr_txt" "$DATADIR/results/${name}_threads.txt" 2>/dev/null || true
+
+    {
+        echo
+        cat "$thr_txt"
+        echo
+    } >> "$DATADIR/out.txt" 2>/dev/null || true
+
+    sync
+    return 0
+}
+
 # ----------------------------------------------------------- lab benchmark
 run_lab_benchmark() { # $1 = test name
     local name="$1"
@@ -796,105 +1059,13 @@ run_lab_benchmark() { # $1 = test name
         echo "=================================================================================================================================================================="
     } > "$time_txt"
 
-    # 6. Thread Scaling Benchmark (for OpenMP tests)
+    # 6. Thread Scaling Benchmark (for OpenMP / multithreaded tests)
     local thr_tsv=""
     local thr_txt=""
-    if grep -q -- "-fopenmp" "$srcdir/build.flags" 2>/dev/null || [ -f "$srcdir/threads.txt" ]; then
-        local work_opt="/tmp/lab_${name}_opt_O2"
-        if [ -x "$work_opt/bin" ]; then
-            local thread_n=""
-            [ -f "$srcdir/threads_n.txt" ] && thread_n=$(head -1 "$srcdir/threads_n.txt" | tr -d ' \r\n')
-            if [ -z "$thread_n" ]; then
-                thread_n="${inputs[${#inputs[@]}-1]}"
-                read -r _ thread_n <<< "$thread_n"
-                [ -z "$thread_n" ] && thread_n="500000000"
-            fi
-
-            echo
-            log "Running OpenMP thread scaling benchmark (N=$thread_n, binary: opt_O2)..."
-
-            local thread_list=()
-            if [ -f "$srcdir/threads.txt" ]; then
-                while IFS= read -r line || [ -n "$line" ]; do
-                    line=$(echo "$line" | sed 's/\r$//; s/[[:space:]]*#.*$//; /^[[:space:]]*$/d')
-                    [ -n "$line" ] && thread_list+=("$line")
-                done < "$srcdir/threads.txt"
-            else
-                local cur_t=1
-                thread_list+=(1)
-                while [ $((cur_t * 2)) -le "$CPUS" ]; do
-                    cur_t=$((cur_t * 2))
-                    thread_list+=("$cur_t")
-                done
-                if [ "$cur_t" -ne "$CPUS" ] && [ "$CPUS" -gt 1 ]; then
-                    thread_list+=("$CPUS")
-                fi
-            fi
-
-            local t1_time=""
-            local thread_rows_tsv=()
-            local thread_rows_txt=()
-
-            for t in "${thread_list[@]}"; do
-                rm -f "$work_opt/.time" "$work_opt/run.out" "$work_opt/run.err"
-                local run_stdin
-                run_stdin=$(printf "%s\n%s\n" "$thread_n" "$t")
-
-                OMP_NUM_THREADS="$t" printf "%s" "$run_stdin" | /usr/bin/time -f "%e" -o "$work_opt/.time" timeout "$TIMEOUT" "$work_opt/bin" > "$work_opt/run.out" 2> "$work_opt/run.err"
-
-                local t_val
-                t_val=$(grep -i "Затраченное время:" "$work_opt/run.out" 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1)
-                [ -z "$t_val" ] && t_val=$(cat "$work_opt/.time" 2>/dev/null | tr -d ' \r\n')
-                [ -z "$t_val" ] && t_val="-"
-
-                if [ "$t" -eq 1 ] && [ "$t_val" != "-" ]; then
-                    t1_time="$t_val"
-                fi
-
-                local speedup="-"
-                local eff="-"
-                if [ "$t_val" != "-" ] && [ -n "$t1_time" ] && [ "$t1_time" != "-" ]; then
-                    read -r speedup eff <<< $(awk -v t1="$t1_time" -v tt="$t_val" -v th="$t" 'BEGIN {
-                        if (tt > 0 && t1 > 0) {
-                            s = t1 / tt;
-                            e = (s / th) * 100.0;
-                            printf "%.2f\t%.1f%%", s, e;
-                        } else {
-                            print "-\t-";
-                        }
-                    }')
-                fi
-
-                thread_rows_tsv+=("$t	$t_val	$speedup	$eff")
-                thread_rows_txt+=("$(printf "%-10s | %-16s | %-16s | %-14s" "$t" "${t_val}с" "${speedup}x" "$eff")")
-                log "   [threads: $t] time=${t_val}s, speedup=${speedup}x, efficiency=${eff}"
-            done
-
-            thr_tsv="$lab_resdir/threads_table.tsv"
-            thr_txt="$lab_resdir/threads_table.txt"
-
-            {
-                printf "Число потоков (T)\tВремя t(T), сек.\tУскорение S (t1/tT)\tЭффективность E (S/T, %%%%)\n"
-                for r in "${thread_rows_tsv[@]}"; do
-                    echo "$r"
-                done
-            } > "$thr_tsv"
-
-            {
-                echo "=================================================================================================="
-                echo "ТАБЛИЦА 3. ИССЛЕДОВАНИЕ МАСШТАБИРУЕМОСТИ ОТ КОЛИЧЕСТВА ПОТОКОВ (OpenMP): $name"
-                echo "Параметр N: $thread_n (уровень оптимизации: O2)"
-                echo "Machine   : $MACHINE ($CPUS cores, $CPU)"
-                echo "Timestamp : $(date -u +'%Y-%m-%d %H:%M:%SZ' 2>/dev/null || date)"
-                echo "--------------------------------------------------------------------------------------------------"
-                printf "%-10s | %-16s | %-16s | %-14s\n" "Потоки (T)" "Время t(T)" "Ускорение S" "Эффективность"
-                echo "--------------------------------------------------------------------------------------------------"
-                for line in "${thread_rows_txt[@]}"; do
-                    echo "$line"
-                done
-                echo "=================================================================================================="
-            } > "$thr_txt"
-        fi
+    if is_multithreaded_test "$srcdir"; then
+        run_thread_benchmark "$name" "$lab_resdir"
+        thr_tsv="$lab_resdir/threads_table.tsv"
+        thr_txt="$lab_resdir/threads_table.txt"
     fi
 
     # 7. Display to console and persist
@@ -1043,6 +1214,11 @@ run_test() { # $1 = test name, $2 = optional ao_level
     fi
 
     write_report "$name" "$resdir" "$req_ao" "${CURRENT_TEST_FLAGS:-$FLAGS}"
+    if is_multithreaded_test "$srcdir"; then
+        echo
+        log "Обнаружен многопоточный тест. Запуск исследования масштабируемости..."
+        run_thread_benchmark "$name" "$resdir"
+    fi
     sync
     log "=== done; report: ${resdir}/report.txt ==="
     log "=== results saved to: ${srcdir}/out.txt and ${DATADIR}/out.txt ==="
@@ -1119,37 +1295,59 @@ menu() {
 
     while true; do
         echo
-        echo "=========================================================="
-        echo "PURETEST  ($MACHINE | ядер: $CPUS | AO: $AO_LEVEL)"
-        echo "Доступные тесты:"
+        echo "========================================================================"
+        echo "                       PURETEST BENCHMARK HARNESS                       "
+        echo "========================================================================"
+        echo "  ПК / Система       : $MACHINE"
+        echo "  Процессор (CPU1)   : $PHYSICAL_CORES ядер, $LOGICAL_THREADS потоков ($CPU)"
+        if [ -n "$SECOND_CPU" ]; then
+            local sec_grid
+            sec_grid=$(calculate_thread_grid "$PHYSICAL_CORES" "$LOGICAL_THREADS" "$SECOND_CPU")
+            echo "  Второй CPU (CPU2)  : $SECOND_CPU  [сетка: $sec_grid]"
+        else
+            echo "  Второй CPU (CPU2)  : не задан  [сетка для CPU1: $(calculate_thread_grid "$PHYSICAL_CORES" "$LOGICAL_THREADS")]"
+        fi
+        echo "  Текущая опт. (AO)  : $AO_LEVEL"
+        echo "------------------------------------------------------------------------"
+        echo "ДОСТУПНЫЕ ТЕСТЫ:"
         local found
         found=$(list_tests)
         if [ -n "$found" ]; then
             for t in $found; do
+                local tag=""
                 if is_lab_test "$TESTSDIR/$t"; then
-                    echo "  * $t  [лабораторный бенчмарк (base vs opt)]"
-                else
-                    echo "  * $t"
+                    tag="[лабораторный base vs opt]"
                 fi
+                if is_multithreaded_test "$TESTSDIR/$t"; then
+                    tag="$tag [многопоточный]"
+                fi
+                printf "  %-18s %s\n" "* $t" "$tag"
             done
         else
             echo "  (тесты не найдены в $TESTSDIR)"
         fi
         echo
-        echo "Команды:"
-        echo "  [a]   Запустить ВСЕ тесты (текущая оптимизация: $AO_LEVEL)"
-        echo "  [ao]  Запустить тест по ВСЕМ уровням AO (матрица O0..Ofast)"
-        echo "  [lab] Лабораторная работа (сравнение base.cpp и opt.cpp для Word)"
-        echo "  [hw]  Паспорт аппаратной архитектуры ПК (machine_specs.tsv)"
-        echo "  [o]   Сменить степень оптимизации AO [Текущая: $AO_LEVEL]"
-        echo "  [l]   Запустить список из run_list.txt / AUTORUN"
-        echo "  [s]   Перейти в интерактивную root-консоль bash"
-        echo "  [c]   Очистить экран"
-        echo "  [q]   Выход в консоль"
+        echo "БЕНЧМАРКИ И ЛАБОРАТОРНЫЕ:"
+        echo "  [lab] Лабораторная работа   — сравнение base vs opt для Word (Таблицы 1, 2, 3)"
+        echo "  [th]  Тест масштабируемости — прогон по сетке потоков (Таблица 3)"
+        echo "  [ao]  Матрица оптимизаций   — исследование ускорения по уровням O0..Ofast"
+        echo "  [a]   Запустить ВСЕ тесты   — полный последовательный запуск (уровень: $AO_LEVEL)"
+        echo "  [l]   Пакетный запуск       — выполнить список из run_list.txt / AUTORUN"
+        echo
+        echo "ПАРАМЕТРЫ И ОБОРУДОВАНИЕ:"
+        echo "  [t]   Второй процессор      — задать CPU2 для расчёта сравнительной сетки"
+        echo "  [o]   Степень оптимизации   — сменить уровень компилятора [Текущий: $AO_LEVEL]"
+        echo "  [hw]  Паспорт архитектуры   — генерация machine_specs.tsv для отчёта"
+        echo
+        echo "СИСТЕМА И ТЕРМИНАЛ:"
+        echo "  [s]   Консоль bash (root)   — интерактивная командная строка"
+        echo "  [c]   Очистить экран        — обновить отображение меню"
         echo "  [r]   Перезагрузка ПК"
         echo "  [p]   Выключение питания"
-        echo "Или введите: <имя_теста> [AO]  (напр. 'lab lab3_pi_omp', 'hw', 'ao bench_cpu')"
-        echo "----------------------------------------------------------"
+        echo "  [q]   Выход в оболочку"
+        echo "------------------------------------------------------------------------"
+        echo "Быстрый ввод: <тест> [AO]  (напр. 'lab lab3_pi_omp', 'th lab3_pi_omp', 'hw')"
+        echo "========================================================================"
         printf "puretest [%s]> " "$AO_LEVEL"
         if ! read -r choice; then
             log "Notice: console input returned EOF; waiting 3s before retry..."
@@ -1201,6 +1399,67 @@ menu() {
                 [ -z "$lab_target" ] && lab_target="$def_lab"
                 if [ -n "$lab_target" ]; then
                     run_lab_benchmark "$lab_target"
+                fi
+                echo
+                printf "Нажмите Enter для возврата в меню... "
+                read -r _ 2>/dev/null || true
+                ;;
+            th|TH|тх|ТХ|threads|потоки)
+                echo
+                local mt_tests=()
+                for t in $(list_tests); do
+                    if is_multithreaded_test "$TESTSDIR/$t"; then
+                        mt_tests+=("$t")
+                    fi
+                done
+                local def_mt="lab3_pi_omp"
+                if [ ${#mt_tests[@]} -gt 0 ]; then
+                    def_mt="${mt_tests[0]}"
+                    echo "Доступные многопоточные тесты: ${mt_tests[*]}"
+                else
+                    echo "Доступные тесты: $(list_tests | tr '\n' ' ')"
+                fi
+                printf "Введите имя теста для анализа масштабируемости [по умолчанию: %s]: " "$def_mt"
+                read -r mt_target
+                [ -z "$mt_target" ] && mt_target="$def_mt"
+                if [ -n "$mt_target" ]; then
+                    run_thread_benchmark "$mt_target"
+                fi
+                echo
+                printf "Нажмите Enter для возврата в меню... "
+                read -r _ 2>/dev/null || true
+                ;;
+            t|T|т|Т)
+                echo
+                echo "=========================================================="
+                echo "         НАСТРОЙКА ВТОРОГО ПРОЦЕССОРА (CPU2)              "
+                echo "=========================================================="
+                echo "Текущий процессор (CPU1) : $PHYSICAL_CORES ядер, $LOGICAL_THREADS потоков ($CPU)"
+                echo "Текущий второй процессор : ${SECOND_CPU:-не задан}"
+                echo
+                echo "Введите количество ядер и потоков второго процессора"
+                echo "в формате 'ядра:потоки' (например: 6:12 или 8:16),"
+                echo "или введите '-' (или 'none') для очистки:"
+                printf "Второй процессор [текущий: %s]> " "${SECOND_CPU:-none}"
+                read -r sec_input
+                if [ "$sec_input" = "-" ] || [ "$sec_input" = "none" ] || [ "$sec_input" = "нет" ]; then
+                    SECOND_CPU=""
+                    rm -f "$DATADIR/second_cpu.txt" 2>/dev/null || true
+                    log "Второй процессор сброшен (тестирование только на текущем CPU1)."
+                elif [ -n "$sec_input" ]; then
+                    local parsed_specs
+                    parsed_specs=$(parse_cpu_specs "$sec_input")
+                    if [ -n "$parsed_specs" ]; then
+                        read -r c2_val t2_val <<< "$parsed_specs"
+                        SECOND_CPU="${c2_val}:${t2_val}"
+                        echo "$SECOND_CPU" > "$DATADIR/second_cpu.txt" 2>/dev/null || true
+                        log "Установлен CPU2: $c2_val ядер, $t2_val потоков (сохранено на DATADISK)"
+                        local sample_grid
+                        sample_grid=$(calculate_thread_grid "$PHYSICAL_CORES" "$LOGICAL_THREADS" "$SECOND_CPU")
+                        log "Рассчитанная сетка потоков: $sample_grid"
+                    else
+                        log "Некорректный формат. Пример: 6:12"
+                    fi
                 fi
                 echo
                 printf "Нажмите Enter для возврата в меню... "
@@ -1316,6 +1575,9 @@ menu() {
                 if [ "$cmd_test" = "lab" ] || [ "$cmd_test" = "лаб" ]; then
                     local lab_target="${cmd_ao:-lab1_exp}"
                     run_lab_benchmark "$lab_target"
+                elif [ "$cmd_test" = "th" ] || [ "$cmd_test" = "тх" ] || [ "$cmd_test" = "threads" ] || [ "$cmd_test" = "потоки" ]; then
+                    local th_target="${cmd_ao:-lab3_pi_omp}"
+                    run_thread_benchmark "$th_target"
                 elif [ "$cmd_test" = "hw" ] || [ "$cmd_test" = "рв" ]; then
                     mkdir -p "$DATADIR/results"
                     puretest-hw "$DATADIR/results" 2>/dev/null || /usr/local/bin/puretest-hw "$DATADIR/results" 2>/dev/null || true
@@ -1350,7 +1612,7 @@ log "TESTSDIR contents: $(ls "$TESTSDIR" 2>/dev/null | tr '\n' ' ' || echo '(emp
 
 # 1. Allow full override of runner.sh directly from DATADISK (no image rebuild required)
 if [ -f "$DATADIR/runner.sh" ] && [ "${PURETEST_RUNNER_OVERRIDDEN:-0}" -ne 1 ]; then
-    log "Override runner detected at $DATADIR/runner.sh — transferring control to DATADISK runner..."
+    log "Override runner detected at $DATADIR/runner.sh -> transferring control to DATADISK runner..."
     export PURETEST_RUNNER_OVERRIDDEN=1
     exec /bin/bash "$DATADIR/runner.sh" "$@"
 fi
@@ -1364,6 +1626,10 @@ for cfg in "$DATADIR/config.env" "$DATADIR/puretest.conf"; do
         break
     fi
 done
+
+if [ -z "$SECOND_CPU" ] && [ -f "$DATADIR/second_cpu.txt" ]; then
+    SECOND_CPU=$(cat "$DATADIR/second_cpu.txt" 2>/dev/null | tr -d '\r\n')
+fi
 
 # Re-apply CPU governor if customized in config.env
 if [ -n "${GOVERNOR:-}" ] && [ "$GOVERNOR" != "performance" ]; then

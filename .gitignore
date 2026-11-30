@@ -55,6 +55,10 @@ test results/
 **/test results/
 DATADISK/
 
+# Local VM scripts
+run_vm.sh
+run_vm*.sh
+
 # OS artifacts
 .DS_Store
 Thumbs.db
