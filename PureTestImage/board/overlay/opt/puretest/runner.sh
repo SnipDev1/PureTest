@@ -40,11 +40,44 @@ export LANG="${LANG:-ru_RU.UTF-8}"
 export LC_ALL="${LC_ALL:-ru_RU.UTF-8}"
 
 # Ensure virtual console is in UTF-8 mode and load Cyrillic font
-printf '\033%%G' > /dev/tty1 2>/dev/null || true
-command -v kbd_mode >/dev/null 2>&1 && kbd_mode -u >/dev/null 2>&1 || true
-command -v unicode_start >/dev/null 2>&1 && unicode_start /usr/share/consolefonts/CyrSlav-Fixed16.psf.gz 2>/dev/null || true
-command -v setfont >/dev/null 2>&1 && (setfont -C /dev/tty1 /usr/share/consolefonts/CyrSlav-Fixed16.psf.gz 2>/dev/null || setfont -C /dev/tty1 CyrSlav-Fixed16 2>/dev/null || setfont CyrSlav-Fixed16 2>/dev/null || true)
-command -v setupcon >/dev/null 2>&1 && setupcon -f --force 2>/dev/null || true
+CYRILLIC_FONT_LOGGED=0
+setup_cyrillic_console() {
+    local tty_dev loaded_font=""
+    for tty_dev in /dev/tty1 /dev/tty2; do
+        if [ -w "$tty_dev" ]; then
+            printf '\033%%G' > "$tty_dev" 2>/dev/null || true
+            command -v kbd_mode >/dev/null 2>&1 && kbd_mode -u -C "$tty_dev" 2>/dev/null || true
+            if command -v setfont >/dev/null 2>&1; then
+                local f
+                for f in \
+                    /usr/share/consolefonts/CyrSlav-Fixed16.psf.gz \
+                    /usr/share/consolefonts/CyrSlav-VGA16.psf.gz \
+                    /usr/share/consolefonts/FullCyrSlav-Fixed16.psf.gz \
+                    /usr/share/consolefonts/Uni2-Fixed16.psf.gz \
+                    CyrSlav-Fixed16; do
+                    if setfont -C "$tty_dev" "$f" 2>/dev/null; then
+                        [ "$tty_dev" = "/dev/tty1" ] && loaded_font="$f"
+                        break
+                    fi
+                done
+            fi
+        fi
+    done
+
+    if [ "$CYRILLIC_FONT_LOGGED" -eq 0 ]; then
+        CYRILLIC_FONT_LOGGED=1
+        if [ -n "$loaded_font" ]; then
+            echo "[puretest] Console UTF-8 font loaded: $loaded_font" >> /tmp/puretest.log 2>/dev/null || true
+        elif ! command -v setfont >/dev/null 2>&1; then
+            echo "[puretest] WARNING: setfont not found on PUREROOT — run ./update_usb.sh to install kbd & console-setup" >> /tmp/puretest.log 2>/dev/null || true
+        elif [ ! -f /usr/share/consolefonts/CyrSlav-Fixed16.psf.gz ]; then
+            echo "[puretest] WARNING: CyrSlav-Fixed16.psf.gz missing on PUREROOT — run ./update_usb.sh to install console-setup" >> /tmp/puretest.log 2>/dev/null || true
+        else
+            echo "[puretest] WARNING: setfont failed on /dev/tty1" >> /tmp/puretest.log 2>/dev/null || true
+        fi
+    fi
+}
+setup_cyrillic_console
 
 # ---------------------------------------------------------------- machine id
 # Read raw DMI product name and sanitize against FAT32-illegal characters (/\:*?"<>|)
@@ -603,22 +636,85 @@ run_thread_benchmark() { # $1 = test name, $2 = optional resdir
         fi
     fi
 
-    # Determine input N
-    local thread_n=""
-    [ -f "$srcdir/threads_n.txt" ] && thread_n=$(head -1 "$srcdir/threads_n.txt" | tr -d ' \r\n')
-    if [ -z "$thread_n" ]; then
-        if [ -f "$srcdir/inputs.txt" ]; then
-            local last_input
-            last_input=$(tail -n 1 "$srcdir/inputs.txt" 2>/dev/null | sed 's/\r$//; s/[[:space:]]*#.*$//')
+    # Extract optional x and last N from inputs.txt
+    local thread_x="" last_n=""
+    if [ -f "$srcdir/inputs.txt" ]; then
+        local last_input
+        last_input=$(sed 's/\r$//; s/[[:space:]]*#.*$//; /^[[:space:]]*$/d' "$srcdir/inputs.txt" 2>/dev/null | tail -n 1)
+        if [ -n "$last_input" ]; then
             local parts=($last_input)
             if [ ${#parts[@]} -ge 2 ]; then
-                thread_n="${parts[1]}"
+                thread_x="${parts[0]}"
+                last_n="${parts[1]}"
             elif [ ${#parts[@]} -eq 1 ]; then
-                thread_n="${parts[0]}"
+                last_n="${parts[0]}"
             fi
         fi
-        [ -z "$thread_n" ] && thread_n="500000000"
     fi
+
+    # Determine input N (threads_n.txt > THREAD_N > dynamic calibration)
+    local thread_n=""
+    if [ -f "$srcdir/threads_n.txt" ]; then
+        thread_n=$(head -1 "$srcdir/threads_n.txt" | tr -d ' \r\n')
+    elif [ -n "${THREAD_N:-}" ]; then
+        thread_n=$(echo "$THREAD_N" | tr -d ' \r\n')
+    else
+        local target_sec="${THREAD_TARGET_SEC:-2.0}"
+        local probe_n=50000000
+        if [ -n "$last_n" ] && [ "$last_n" -lt 50000000 ] 2>/dev/null && [ "$last_n" -ge 100000 ] 2>/dev/null; then
+            probe_n="$last_n"
+        fi
+
+        local step=0 t_probe=""
+        while [ "$step" -lt 3 ]; do
+            step=$((step + 1))
+            local probe_stdin
+            if [ -n "$thread_x" ]; then
+                probe_stdin=$(printf "%s\n%s\n1\n" "$thread_x" "$probe_n")
+            else
+                probe_stdin=$(printf "%s\n1\n" "$probe_n")
+            fi
+            rm -f "$work_opt/.time" "$work_opt/run.out" "$work_opt/run.err"
+            printf "%s" "$probe_stdin" | OMP_NUM_THREADS=1 /usr/bin/time -f "%e" -o "$work_opt/.time" timeout "$TIMEOUT" "$work_opt/bin" > "$work_opt/run.out" 2> "$work_opt/run.err"
+            local rc_p=$?
+            if [ "$rc_p" -ne 0 ]; then
+                t_probe=""
+                break
+            fi
+            t_probe=$(grep -i "Затраченное время:" "$work_opt/run.out" 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1)
+            [ -z "$t_probe" ] && t_probe=$(cat "$work_opt/.time" 2>/dev/null | tr -d ' \r\n')
+
+            local too_fast
+            too_fast=$(LC_ALL=C awk -v tp="$t_probe" 'BEGIN { print (tp+0 < 0.05) ? 1 : 0 }' 2>/dev/null || echo 0)
+            if [ "$too_fast" -eq 1 ] && [ "$probe_n" -lt 5000000000 ]; then
+                probe_n=$((probe_n * 10))
+                [ "$probe_n" -gt 5000000000 ] && probe_n=5000000000
+            else
+                break
+            fi
+        done
+
+        local valid_probe
+        valid_probe=$(LC_ALL=C awk -v tp="$t_probe" 'BEGIN { print (tp+0 > 0) ? 1 : 0 }' 2>/dev/null || echo 0)
+        if [ "$valid_probe" -eq 1 ]; then
+            thread_n=$(LC_ALL=C awk -v pn="$probe_n" -v tp="$t_probe" -v ts="$target_sec" 'BEGIN {
+                raw = pn * (ts / tp);
+                if (raw >= 500000000) step = 50000000;
+                else if (raw >= 100000000) step = 10000000;
+                else if (raw >= 10000000) step = 1000000;
+                else step = 100000;
+                n = int((raw / step) + 0.5) * step;
+                if (n < 1000000) n = 1000000;
+                if (n > 10000000000) n = 10000000000;
+                printf "%.0f", n;
+            }' 2>/dev/null)
+            log "Калибровка N (1 поток): N=$probe_n -> ${t_probe}с => выбрано N=$thread_n (цель ${target_sec}с)"
+        else
+            thread_n="${last_n:-500000000}"
+            log "Калибровка N не удалась, используется N=$thread_n"
+        fi
+    fi
+    [ -z "$thread_n" ] && thread_n="${last_n:-500000000}"
 
     # Prompt for 2nd CPU if unset and interactive
     if [ -z "$SECOND_CPU" ] && [ -t 0 ]; then
@@ -655,8 +751,11 @@ run_thread_benchmark() { # $1 = test name, $2 = optional resdir
         read -r sec_c sec_t <<< "$(parse_cpu_specs "$SECOND_CPU")"
     fi
 
+    local th_runs="${RUNS:-3}"
+    [ "$th_runs" -lt 1 ] 2>/dev/null && th_runs=1
+
     echo
-    log "Running multithreaded scaling benchmark for: $name (binary: opt_O2)"
+    log "Running multithreaded scaling benchmark for: $name (binary: opt_O2, runs: $th_runs)"
     log "Текущий CPU1 : $PHYSICAL_CORES ядер, $LOGICAL_THREADS потоков ($CPU)"
     if [ -n "$sec_c" ]; then
         log "Второй CPU2  : $sec_c ядер, $sec_t потоков"
@@ -669,16 +768,37 @@ run_thread_benchmark() { # $1 = test name, $2 = optional resdir
     local thread_rows_txt=()
 
     for t in "${thread_list[@]}"; do
-        rm -f "$work_opt/.time" "$work_opt/run.out" "$work_opt/run.err"
         local run_stdin
-        run_stdin=$(printf "%s\n%s\n" "$thread_n" "$t")
+        if [ -n "$thread_x" ]; then
+            run_stdin=$(printf "%s\n%s\n%s\n" "$thread_x" "$thread_n" "$t")
+        else
+            run_stdin=$(printf "%s\n%s\n" "$thread_n" "$t")
+        fi
 
-        OMP_NUM_THREADS="$t" printf "%s" "$run_stdin" | /usr/bin/time -f "%e" -o "$work_opt/.time" timeout "$TIMEOUT" "$work_opt/bin" > "$work_opt/run.out" 2> "$work_opt/run.err"
-
-        local t_val
-        t_val=$(grep -i "Затраченное время:" "$work_opt/run.out" 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1)
-        [ -z "$t_val" ] && t_val=$(cat "$work_opt/.time" 2>/dev/null | tr -d ' \r\n')
-        [ -z "$t_val" ] && t_val="-"
+        local t_val="-"
+        local r_idx=0
+        while [ "$r_idx" -lt "$th_runs" ]; do
+            r_idx=$((r_idx + 1))
+            rm -f "$work_opt/.time" "$work_opt/run.out" "$work_opt/run.err"
+            printf "%s" "$run_stdin" | OMP_NUM_THREADS="$t" /usr/bin/time -f "%e" -o "$work_opt/.time" timeout "$TIMEOUT" "$work_opt/bin" > "$work_opt/run.out" 2> "$work_opt/run.err"
+            local rc_t=$?
+            if [ "$rc_t" -eq 0 ]; then
+                local cur_t
+                cur_t=$(grep -i "Затраченное время:" "$work_opt/run.out" 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1)
+                [ -z "$cur_t" ] && cur_t=$(cat "$work_opt/.time" 2>/dev/null | tr -d ' \r\n')
+                if [ -n "$cur_t" ]; then
+                    if [ "$t_val" = "-" ]; then
+                        t_val="$cur_t"
+                    else
+                        local is_faster
+                        is_faster=$(LC_ALL=C awk -v cur="$cur_t" -v best="$t_val" 'BEGIN { print (cur+0 > 0 && (best+0 <= 0 || cur+0 < best+0)) ? 1 : 0 }' 2>/dev/null || echo 0)
+                        [ "$is_faster" -eq 1 ] && t_val="$cur_t"
+                    fi
+                fi
+            else
+                log "   [threads: $t, run $r_idx/$th_runs] failed (exit $rc_t)"
+            fi
+        done
 
         if [ "$t" -eq 1 ] && [ "$t_val" != "-" ]; then
             t1_time="$t_val"
@@ -687,7 +807,7 @@ run_thread_benchmark() { # $1 = test name, $2 = optional resdir
         local speedup="-"
         local eff="-"
         if [ "$t_val" != "-" ] && [ -n "$t1_time" ] && [ "$t1_time" != "-" ]; then
-            read -r speedup eff <<< $(awk -v t1="$t1_time" -v tt="$t_val" -v th="$t" 'BEGIN {
+            read -r speedup eff <<< $(LC_ALL=C awk -v t1="$t1_time" -v tt="$t_val" -v th="$t" 'BEGIN {
                 if (tt > 0 && t1 > 0) {
                     s = t1 / tt;
                     e = (s / th) * 100.0;
@@ -714,7 +834,7 @@ run_thread_benchmark() { # $1 = test name, $2 = optional resdir
     local thr_txt="$lab_resdir/threads_table.txt"
 
     {
-        printf "Число потоков (T)\tВремя t(T), сек.\tУскорение S (t1/tT)\tЭффективность E (S/T, %%%%)\n"
+        printf "Число потоков (T)\tВремя t(T), сек. (N=%s)\tУскорение S (t1/tT)\tЭффективность E (S/T, %%)\n" "$thread_n"
         for r in "${thread_rows_tsv[@]}"; do
             echo "$r"
         done
@@ -754,6 +874,51 @@ run_thread_benchmark() { # $1 = test name, $2 = optional resdir
 }
 
 # ----------------------------------------------------------- lab benchmark
+exec_lab_binary() { # $1 = workdir, $2 = stdin_data, $3 = reps, $4 = label
+    local work="$1" stdin_data="$2" reps="${3:-1}" label="$4"
+    LAB_TIME="-"
+    LAB_VAL="-"
+    [ "$reps" -lt 1 ] 2>/dev/null && reps=1
+
+    local r=0
+    while [ "$r" -lt "$reps" ]; do
+        r=$((r + 1))
+        rm -f "$work/.time" "$work/run.out" "$work/run.err"
+        printf "%s" "$stdin_data" | /usr/bin/time -f "%e" -o "$work/.time" timeout "$TIMEOUT" "$work/bin" > "$work/run.out" 2> "$work/run.err"
+        local rc=$?
+        if [ "$rc" -eq 124 ]; then
+            log "   [$label] timed out"
+            LAB_TIME="-"
+            LAB_VAL="-"
+            return 124
+        elif [ "$rc" -ne 0 ]; then
+            log "   [$label] exited with code $rc"
+            continue
+        fi
+
+        local cur_t cur_v
+        cur_t=$(grep -i "Затраченное время:" "$work/run.out" 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1)
+        [ -z "$cur_t" ] && cur_t=$(cat "$work/.time" 2>/dev/null | tr -d ' \r\n')
+        cur_v=$(grep -oE '=\s*[-+]?[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?' "$work/run.out" 2>/dev/null | tr -d '= ' | tail -1)
+        [ -z "$cur_v" ] && cur_v="-"
+
+        if [ -n "$cur_t" ]; then
+            if [ "$LAB_TIME" = "-" ]; then
+                LAB_TIME="$cur_t"
+                LAB_VAL="$cur_v"
+            else
+                local is_faster
+                is_faster=$(LC_ALL=C awk -v cur="$cur_t" -v best="$LAB_TIME" 'BEGIN { print (cur+0 > 0 && (best+0 <= 0 || cur+0 < best+0)) ? 1 : 0 }' 2>/dev/null || echo 0)
+                if [ "$is_faster" -eq 1 ]; then
+                    LAB_TIME="$cur_t"
+                    LAB_VAL="$cur_v"
+                fi
+            fi
+        fi
+    done
+    return 0
+}
+
 run_lab_benchmark() { # $1 = test name
     local name="$1"
     have_test "$name" || { log "no such test: $name"; return 1; }
@@ -845,6 +1010,19 @@ run_lab_benchmark() { # $1 = test name
     [ -f "$srcdir/max_base_n" ] && max_base_n=$(tr -d ' \r\n' < "$srcdir/max_base_n")
     local base_timeout_hit=0
 
+    local is_mt=0
+    is_multithreaded_test "$srcdir" && is_mt=1
+
+    local any_has_x=0
+    for inp in "${inputs[@]}"; do
+        local px pn
+        read -r px pn <<< "$inp"
+        if [ -n "$pn" ]; then
+            any_has_x=1
+            break
+        fi
+    done
+
     local acc_rows=()
     local timing_rows_tsv=()
     local timing_rows_txt=()
@@ -880,73 +1058,49 @@ run_lab_benchmark() { # $1 = test name
         for lvl in "${lab_levels[@]}"; do
             local work_base="/tmp/lab_${name}_base_${lvl}"
             local work_opt="/tmp/lab_${name}_opt_${lvl}"
+            local lab_reps=1
+            if [ "$is_mt" -eq 1 ] && [ "$lvl" = "O2" ]; then
+                lab_reps="${RUNS:-3}"
+            fi
 
             # --- Base execution ---
             local t_b="-"
             local val_b="-"
-            if [ "$base_timeout_hit" -eq 1 ] || [ "$cur_n" -gt "$max_base_n" ]; then
-                t_b="-"
-                val_b="-"
-            else
-                rm -f "$work_base/.time" "$work_base/run.out" "$work_base/run.err"
-                printf "%s" "$stdin_data" | /usr/bin/time -f "%e" -o "$work_base/.time" timeout "$TIMEOUT" "$work_base/bin" > "$work_base/run.out" 2> "$work_base/run.err"
-                local rc=$?
-                if [ $rc -eq 124 ]; then
+            if [ "$base_timeout_hit" -eq 0 ] && [ "$cur_n" -le "$max_base_n" ]; then
+                exec_lab_binary "$work_base" "$stdin_data" "$lab_reps" "base $lvl"
+                if [ $? -eq 124 ]; then
                     log "   [base $lvl] timed out on n=$cur_n; marking timeout and skipping future base runs"
                     base_timeout_hit=1
-                    t_b="-"
-                    val_b="-"
-                elif [ $rc -ne 0 ]; then
-                    log "   [base $lvl] exited with code $rc"
-                    t_b="-"
-                    val_b="-"
                 else
-                    local int_t
-                    int_t=$(grep -i "Затраченное время:" "$work_base/run.out" 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1)
-                    if [ -n "$int_t" ]; then
-                        t_b="$int_t"
-                    else
-                        t_b=$(cat "$work_base/.time" 2>/dev/null | tr -d ' \r\n')
-                    fi
-                    val_b=$(grep -oE '=\s*[-+]?[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?' "$work_base/run.out" 2>/dev/null | tr -d '= ' | tail -1)
-                    [ -z "$val_b" ] && val_b="-"
+                    t_b="$LAB_TIME"
+                    val_b="$LAB_VAL"
                 fi
             fi
 
             # --- Opt execution ---
             local t_o="-"
             local val_o="-"
-            rm -f "$work_opt/.time" "$work_opt/run.out" "$work_opt/run.err"
-            printf "%s" "$stdin_data" | /usr/bin/time -f "%e" -o "$work_opt/.time" timeout "$TIMEOUT" "$work_opt/bin" > "$work_opt/run.out" 2> "$work_opt/run.err"
-            local rc_opt=$?
-            if [ $rc_opt -ne 0 ]; then
-                log "   [opt $lvl] failed (exit $rc_opt)"
-                t_o="-"
-                val_o="-"
-            else
-                local int_t_opt
-                int_t_opt=$(grep -i "Затраченное время:" "$work_opt/run.out" 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1)
-                if [ -n "$int_t_opt" ]; then
-                    t_o="$int_t_opt"
-                else
-                    t_o=$(cat "$work_opt/.time" 2>/dev/null | tr -d ' \r\n')
-                fi
-                val_o=$(grep -oE '=\s*[-+]?[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?' "$work_opt/run.out" 2>/dev/null | tr -d '= ' | tail -1)
-                [ -z "$val_o" ] && val_o="-"
-            fi
+            exec_lab_binary "$work_opt" "$stdin_data" "$lab_reps" "opt $lvl"
+            t_o="$LAB_TIME"
+            val_o="$LAB_VAL"
 
-            # --- Gain % calculation ---
+            # --- Speedup / Gain % calculation ---
             local cur_gain="-"
             if [ "$t_b" != "-" ] && [ "$t_o" != "-" ]; then
-                cur_gain=$(awk -v b="$t_b" -v opt="$t_o" 'BEGIN {
-                    if (opt > 0) {
-                        g = ((b - opt) / opt) * 100.0;
-                        if (g >= 0) printf "+%.1f%%", g;
-                        else printf "%.1f%%", g;
-                    } else if (b == opt) {
-                        print "0.0%";
+                cur_gain=$(LC_ALL=C awk -v b="$t_b" -v opt="$t_o" -v mt="$is_mt" 'BEGIN {
+                    if (mt == 1) {
+                        if (opt > 0 && b > 0) printf "%.2f", b / opt;
+                        else print "-";
                     } else {
-                        print "-";
+                        if (opt > 0) {
+                            g = ((b - opt) / opt) * 100.0;
+                            if (g >= 0) printf "+%.1f%%", g;
+                            else printf "%.1f%%", g;
+                        } else if (b == opt) {
+                            print "0.0%";
+                        } else {
+                            print "-";
+                        }
                     }
                 }' 2>/dev/null || echo "-")
             fi
@@ -972,46 +1126,73 @@ run_lab_benchmark() { # $1 = test name
         if [ -f "$srcdir/ref.sh" ]; then
             val_ref=$(/bin/bash "$srcdir/ref.sh" "$cur_x" "$cur_n" 2>/dev/null || echo "-")
         elif [[ "$name" == *"pi"* ]]; then
-            val_ref=$(awk 'BEGIN { printf "%.30f", 4.0 * atan2(1, 1) }' 2>/dev/null || echo "-")
+            val_ref=$(LC_ALL=C awk 'BEGIN { printf "%.30f", 4.0 * atan2(1, 1) }' 2>/dev/null || echo "-")
         else
-            val_ref=$(awk -v x="$cur_x" 'BEGIN { printf "%.30f", exp(x) }' 2>/dev/null || echo "-")
+            val_ref=$(LC_ALL=C awk -v x="$cur_x" 'BEGIN { printf "%.30f", exp(x) }' 2>/dev/null || echo "-")
         fi
 
         # --- Absolute Error Calculation ---
         local err="-"
         if [ "$val_opt_acc" != "-" ] && [ "$val_ref" != "-" ]; then
-            err=$(awk -v calc="$val_opt_acc" -v ref="$val_ref" 'BEGIN {
+            err=$(LC_ALL=C awk -v calc="$val_opt_acc" -v ref="$val_ref" 'BEGIN {
                 diff = calc - ref;
                 if (diff < 0) diff = -diff;
                 printf "%.10e", diff;
             }' 2>/dev/null || echo "-")
         fi
 
-        # Store for Table 1 (Accuracy)
-        acc_rows+=("$cur_x	$cur_n	$val_base_acc	$val_opt_acc	$val_ref	$err")
-
-        # Store for Table 2 (Timing)
+        # Store for Table 1 (Accuracy) & Table 2 (Timing)
         local tb0="${t_base_levels[0]:--}" to0="${t_opt_levels[0]:--}" g0="${gain_levels[0]:--}"
         local tb1="${t_base_levels[1]:--}" to1="${t_opt_levels[1]:--}" g1="${gain_levels[1]:--}"
         local tb2="${t_base_levels[2]:--}" to2="${t_opt_levels[2]:--}" g2="${gain_levels[2]:--}"
 
-        timing_rows_tsv+=("$cur_x	$cur_n	$tb0	$to0	$g0	$tb1	$to1	$g1	$tb2	$to2	$g2")
-
         local txt_line
-        txt_line=$(printf "%-8s | %-12s | %-11s | %-11s | %-11s | %-11s | %-11s | %-11s | %-11s | %-11s | %-11s" \
-            "$cur_x" "$cur_n" \
-            "${tb0}s" "${to0}s" "$g0" \
-            "${tb1}s" "${to1}s" "$g1" \
-            "${tb2}s" "${to2}s" "$g2" | sed 's/-s/-/g')
+        if [ "$any_has_x" -eq 1 ]; then
+            acc_rows+=("$cur_x	$cur_n	$val_base_acc	$val_opt_acc	$val_ref	$err")
+            timing_rows_tsv+=("$cur_x	$cur_n	$tb0	$to0	$g0	$tb1	$to1	$g1	$tb2	$to2	$g2")
+            txt_line=$(printf "%-8s | %-12s | %-11s | %-11s | %-11s | %-11s | %-11s | %-11s | %-11s | %-11s | %-11s" \
+                "$cur_x" "$cur_n" \
+                "${tb0}s" "${to0}s" "$g0" \
+                "${tb1}s" "${to1}s" "$g1" \
+                "${tb2}s" "${to2}s" "$g2" | sed 's/-s/-/g')
+        else
+            acc_rows+=("$cur_n	$val_base_acc	$val_opt_acc	$val_ref	$err")
+            timing_rows_tsv+=("$cur_n	$tb0	$to0	$g0	$tb1	$to1	$g1	$tb2	$to2	$g2")
+            txt_line=$(printf "%-12s | %-11s | %-11s | %-11s | %-11s | %-11s | %-11s | %-11s | %-11s | %-11s" \
+                "$cur_n" \
+                "${tb0}s" "${to0}s" "$g0" \
+                "${tb1}s" "${to1}s" "$g1" \
+                "${tb2}s" "${to2}s" "$g2" | sed 's/-s/-/g')
+        fi
         timing_rows_txt+=("$txt_line")
     done
+
+    local col_base_acc="без алг. опт." col_opt_acc="с алг. опт."
+    local col_base_t="без алг. опт." col_opt_t="с алг. опт." col_gain_t="выигрыш, %"
+    local col_base_txt="без опт." col_opt_txt="с опт." col_gain_txt="выигрыш %"
+    local tbl2_title="ТАБЛИЦА 2. ВРЕМЯ РАБОТЫ И ВЫИГРЫШ ОТ АЛГОРИТМИЧЕСКОЙ ОПТИМИЗАЦИИ: $name"
+    if [ "$is_mt" -eq 1 ]; then
+        col_base_acc="без OpenMP (1 поток)"
+        col_opt_acc="с OpenMP"
+        col_base_t="без OpenMP"
+        col_opt_t="с OpenMP"
+        col_gain_t="ускорение, раз"
+        col_base_txt="без OMP"
+        col_opt_txt="с OMP"
+        col_gain_txt="ускорение"
+        tbl2_title="ТАБЛИЦА 2. ВРЕМЯ РАБОТЫ И УСКОРЕНИЕ ОТ РАСПАРАЛЛЕЛИВАНИЯ (OpenMP): $name"
+    fi
 
     # 4. Generate Accuracy Table (TSV and TXT)
     local acc_tsv="$lab_resdir/accuracy_table.tsv"
     local acc_txt="$lab_resdir/accuracy_table.txt"
 
     {
-        printf "Значение x\tЗначение n\tбез алг. опт.\tс алг. опт.\tЭталон (калькулятор)\tПогрешность\n"
+        if [ "$any_has_x" -eq 1 ]; then
+            printf "Значение x\tЗначение n\t%s\t%s\tЭталон (калькулятор)\tПогрешность\n" "$col_base_acc" "$col_opt_acc"
+        else
+            printf "Значение n\t%s\t%s\tЭталон (калькулятор)\tПогрешность\n" "$col_base_acc" "$col_opt_acc"
+        fi
         for r in "${acc_rows[@]}"; do
             echo "$r"
         done
@@ -1023,12 +1204,21 @@ run_lab_benchmark() { # $1 = test name
         echo "Machine   : $MACHINE ($CPUS cores, $CPU)"
         echo "Timestamp : $(date -u +'%Y-%m-%d %H:%M:%SZ' 2>/dev/null || date)"
         echo "--------------------------------------------------------------------------------------------------------------------------------------------------"
-        printf "%-10s | %-12s | %-32s | %-32s | %-32s | %-14s\n" "Значение x" "Значение n" "без алг. опт." "с алг. опт." "Эталон (калькулятор)" "Погрешность"
-        echo "--------------------------------------------------------------------------------------------------------------------------------------------------"
-        for r in "${acc_rows[@]}"; do
-            IFS=$'\t' read -r ax an ab ao ar ae <<< "$r"
-            printf "%-10s | %-12s | %-32s | %-32s | %-32s | %-14s\n" "$ax" "$an" "$ab" "$ao" "$ar" "$ae"
-        done
+        if [ "$any_has_x" -eq 1 ]; then
+            printf "%-10s | %-12s | %-32s | %-32s | %-32s | %-14s\n" "Значение x" "Значение n" "$col_base_acc" "$col_opt_acc" "Эталон (калькулятор)" "Погрешность"
+            echo "--------------------------------------------------------------------------------------------------------------------------------------------------"
+            for r in "${acc_rows[@]}"; do
+                IFS=$'\t' read -r ax an ab ao ar ae <<< "$r"
+                printf "%-10s | %-12s | %-32s | %-32s | %-32s | %-14s\n" "$ax" "$an" "$ab" "$ao" "$ar" "$ae"
+            done
+        else
+            printf "%-12s | %-32s | %-32s | %-32s | %-14s\n" "Значение n" "$col_base_acc" "$col_opt_acc" "Эталон (калькулятор)" "Погрешность"
+            echo "--------------------------------------------------------------------------------------------------------------------------------------------------"
+            for r in "${acc_rows[@]}"; do
+                IFS=$'\t' read -r an ab ao ar ae <<< "$r"
+                printf "%-12s | %-32s | %-32s | %-32s | %-14s\n" "$an" "$ab" "$ao" "$ar" "$ae"
+            done
+        fi
         echo "=================================================================================================================================================="
     } > "$acc_txt"
 
@@ -1037,8 +1227,19 @@ run_lab_benchmark() { # $1 = test name
     local time_txt="$lab_resdir/timing_table.txt"
 
     {
-        printf "Значение x\tЗначение n\tБез оптимизации (Od / O0)\t\t\tС оптимизацией по скорости (O1)\t\t\tС оптимизацией по скорости (O2)\n"
-        printf "\t\tбез алг. опт.\tс алг. опт.\tвыигрыш, %%\tбез алг. опт.\tс алг. опт.\tвыигрыш, %%\tбез алг. опт.\tс алг. опт.\tвыигрыш, %%\n"
+        if [ "$any_has_x" -eq 1 ]; then
+            printf "Значение x\tЗначение n\tБез оптимизации (Od / O0)\t\t\tС оптимизацией по скорости (O1)\t\t\tС оптимизацией по скорости (O2)\n"
+            printf "\t\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
+                "$col_base_t" "$col_opt_t" "$col_gain_t" \
+                "$col_base_t" "$col_opt_t" "$col_gain_t" \
+                "$col_base_t" "$col_opt_t" "$col_gain_t"
+        else
+            printf "Значение n\tБез оптимизации (Od / O0)\t\t\tС оптимизацией по скорости (O1)\t\t\tС оптимизацией по скорости (O2)\n"
+            printf "\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
+                "$col_base_t" "$col_opt_t" "$col_gain_t" \
+                "$col_base_t" "$col_opt_t" "$col_gain_t" \
+                "$col_base_t" "$col_opt_t" "$col_gain_t"
+        fi
         for r in "${timing_rows_tsv[@]}"; do
             echo "$r"
         done
@@ -1046,12 +1247,23 @@ run_lab_benchmark() { # $1 = test name
 
     {
         echo "=================================================================================================================================================================="
-        echo "ТАБЛИЦА 2. ВРЕМЯ РАБОТЫ И ВЫИГРЫШ ОТ АЛГОРИТМИЧЕСКОЙ ОПТИМИЗАЦИИ: $name"
+        echo "$tbl2_title"
         echo "Machine   : $MACHINE ($CPUS cores, $CPU)"
         echo "Timestamp : $(date -u +'%Y-%m-%d %H:%M:%SZ' 2>/dev/null || date)"
         echo "------------------------------------------------------------------------------------------------------------------------------------------------------------------"
-        printf "%-8s | %-12s | %-37s | %-37s | %-37s\n" "x" "n" "Без оптимизации (Od / O0)" "С оптимизацией по скорости (O1)" "С оптимизацией по скорости (O2)"
-        printf "%-8s | %-12s | %-11s | %-11s | %-11s | %-11s | %-11s | %-11s | %-11s | %-11s | %-11s\n" "" "" "без опт." "с опт." "выигрыш %" "без опт." "с опт." "выигрыш %" "без опт." "с опт." "выигрыш %"
+        if [ "$any_has_x" -eq 1 ]; then
+            printf "%-8s | %-12s | %-37s | %-37s | %-37s\n" "x" "n" "Без оптимизации (Od / O0)" "С оптимизацией по скорости (O1)" "С оптимизацией по скорости (O2)"
+            printf "%-8s | %-12s | %-11s | %-11s | %-11s | %-11s | %-11s | %-11s | %-11s | %-11s | %-11s\n" \
+                "" "" "$col_base_txt" "$col_opt_txt" "$col_gain_txt" \
+                "$col_base_txt" "$col_opt_txt" "$col_gain_txt" \
+                "$col_base_txt" "$col_opt_txt" "$col_gain_txt"
+        else
+            printf "%-12s | %-37s | %-37s | %-37s\n" "n" "Без оптимизации (Od / O0)" "С оптимизацией по скорости (O1)" "С оптимизацией по скорости (O2)"
+            printf "%-12s | %-11s | %-11s | %-11s | %-11s | %-11s | %-11s | %-11s | %-11s | %-11s\n" \
+                "" "$col_base_txt" "$col_opt_txt" "$col_gain_txt" \
+                "$col_base_txt" "$col_opt_txt" "$col_gain_txt" \
+                "$col_base_txt" "$col_opt_txt" "$col_gain_txt"
+        fi
         echo "------------------------------------------------------------------------------------------------------------------------------------------------------------------"
         for line in "${timing_rows_txt[@]}"; do
             echo "$line"
@@ -1292,6 +1504,7 @@ run_test_list() { # $1 = file path
 menu() {
     # Suppress runtime kernel messages from printing over the console UI
     dmesg -n 1 2>/dev/null || true
+    setup_cyrillic_console
 
     while true; do
         echo

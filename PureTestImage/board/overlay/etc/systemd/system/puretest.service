@@ -1,6 +1,6 @@
 [Unit]
 Description=PureTestImage benchmark harness
-After=multi-user.target local-fs.target
+After=multi-user.target local-fs.target console-setup.service
 Wants=local-fs.target
 Conflicts=getty@tty1.service
 

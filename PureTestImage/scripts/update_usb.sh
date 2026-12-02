@@ -202,7 +202,7 @@ if [ -n "$EFI_DEV" ] && [ -b "$EFI_DEV" ]; then
         log_ok "Secure Boot binaries verified: BOOTX64.EFI (shim) + grubx64.efi"
     fi
 
-    # Update grub.cfg on ESP
+    # Update grub.cfg and Unicode font on ESP
     if [ -f "$REPO_ROOT/board/grub.cfg.in" ]; then
         cp "$REPO_ROOT/board/grub.cfg.in" "$MNT_EFI/EFI/BOOT/grub.cfg" 2>/dev/null || true
         cp "$REPO_ROOT/board/grub.cfg.in" "$MNT_EFI/EFI/debian/grub.cfg" 2>/dev/null || true
@@ -210,6 +210,15 @@ if [ -n "$EFI_DEV" ] && [ -b "$EFI_DEV" ]; then
         cp "$REPO_ROOT/board/grub.cfg.in" "$MNT_EFI/boot/grub/grub.cfg" 2>/dev/null || true
         log_ok "Updated GRUB config on EFIBOOT"
     fi
+    for gf in /usr/share/grub/unicode.pf2 /boot/grub/fonts/unicode.pf2 /boot/grub2/fonts/unicode.pf2; do
+        if [ -f "$gf" ]; then
+            mkdir -p "$MNT_EFI/boot/grub/fonts" "$MNT_EFI/EFI/BOOT/fonts"
+            cp "$gf" "$MNT_EFI/boot/grub/fonts/unicode.pf2" 2>/dev/null || true
+            cp "$gf" "$MNT_EFI/EFI/BOOT/fonts/unicode.pf2" 2>/dev/null || true
+            log_ok "Updated GRUB Unicode font on EFIBOOT"
+            break
+        fi
+    done
     
     umount "$MNT_EFI"
 else
@@ -282,17 +291,86 @@ EOF_UPGRADE
         else
             cp -r "$REPO_ROOT/board/overlay"/* "$MNT_ROOT/" 2>/dev/null || true
         fi
+        rm -f "$MNT_ROOT/etc/console-setup/cached_"* 2>/dev/null || true
         chmod +x "$MNT_ROOT/opt/puretest/runner.sh" 2>/dev/null || true
         chmod +x "$MNT_ROOT/usr/local/bin/"* 2>/dev/null || true
         log_ok "Synchronized system overlay into PUREROOT"
     fi
 
-    # Update grub.cfg in PUREROOT
+    # Ensure Cyrillic console font packages (kbd, console-setup) and ru_RU.UTF-8 locale are installed
+    NEED_CYR_PKGS=0
+    if [ ! -x "$MNT_ROOT/usr/bin/setfont" ] && [ ! -x "$MNT_ROOT/bin/setfont" ]; then
+        NEED_CYR_PKGS=1
+    fi
+    if [ ! -f "$MNT_ROOT/usr/share/consolefonts/CyrSlav-Fixed16.psf.gz" ]; then
+        NEED_CYR_PKGS=1
+    fi
+    LOC_LIST=$(chroot "$MNT_ROOT" locale -a 2>/dev/null || true)
+    case "$LOC_LIST" in
+        *ru_RU.utf*|*ru_RU.UTF*) ;;
+        *) NEED_CYR_PKGS=1 ;;
+    esac
+
+    if [ "$NEED_CYR_PKGS" -eq 1 ]; then
+        log_info "Installing missing Cyrillic console fonts & ru_RU.UTF-8 locale inside PUREROOT..."
+        rm -f "$MNT_ROOT/etc/resolv.conf"
+        cp -L /etc/resolv.conf "$MNT_ROOT/etc/resolv.conf" 2>/dev/null || true
+        mount --bind /dev "$MNT_ROOT/dev"
+        mount --bind /proc "$MNT_ROOT/proc"
+        mount --bind /sys "$MNT_ROOT/sys"
+
+        chroot "$MNT_ROOT" /bin/bash -s << 'EOF_CYR'
+            set -e
+            export DEBIAN_FRONTEND=noninteractive
+            echo 'APT::Install-Recommends "false";' > /etc/apt/apt.conf.d/99puretest
+            if ! grep -q "deb.debian.org/debian" /etc/apt/sources.list 2>/dev/null; then
+                cat > /etc/apt/sources.list << SOURCES
+deb http://deb.debian.org/debian bookworm main contrib non-free non-free-firmware
+deb http://deb.debian.org/debian bookworm-updates main contrib non-free non-free-firmware
+deb http://deb.debian.org/debian bookworm-backports main contrib non-free non-free-firmware
+SOURCES
+            fi
+            apt-get -o Acquire::Retries=5 update
+            apt-get -o Acquire::Retries=5 install -y --no-install-recommends kbd console-setup locales
+            if [ -f /etc/locale.gen ]; then
+                sed -i 's/^# *\(ru_RU.UTF-8 UTF-8\)/\1/' /etc/locale.gen 2>/dev/null || true
+                sed -i 's/^# *\(en_US.UTF-8 UTF-8\)/\1/' /etc/locale.gen 2>/dev/null || true
+                locale-gen || true
+                update-locale LANG=ru_RU.UTF-8 LC_ALL=ru_RU.UTF-8 2>/dev/null || true
+            fi
+            rm -f /etc/console-setup/cached_* 2>/dev/null || true
+            setupcon --save-only 2>/dev/null || true
+            apt-get clean
+            rm -rf /var/lib/apt/lists/*
+EOF_CYR
+
+        umount -l "$MNT_ROOT/sys" 2>/dev/null || true
+        umount -l "$MNT_ROOT/proc" 2>/dev/null || true
+        umount -l "$MNT_ROOT/dev" 2>/dev/null || true
+        rm -f "$MNT_ROOT/etc/resolv.conf"
+        log_ok "Installed Cyrillic console fonts (CyrSlav-Fixed16) and ru_RU.UTF-8 locale"
+    else
+        rm -f "$MNT_ROOT/etc/console-setup/cached_"* 2>/dev/null || true
+        chroot "$MNT_ROOT" setupcon --save-only 2>/dev/null || true
+        log_ok "Verified Cyrillic console fonts & ru_RU.UTF-8 locale on PUREROOT"
+    fi
+
+    # Update grub.cfg and Unicode font in PUREROOT
     if [ -f "$REPO_ROOT/board/grub.cfg.in" ]; then
         mkdir -p "$MNT_ROOT/boot/grub"
         cp "$REPO_ROOT/board/grub.cfg.in" "$MNT_ROOT/boot/grub/grub.cfg" 2>/dev/null || true
         log_ok "Updated GRUB config in PUREROOT"
     fi
+    mkdir -p "$MNT_ROOT/boot/grub/fonts"
+    for gf in "$MNT_ROOT/usr/share/grub/unicode.pf2" /usr/share/grub/unicode.pf2 "$MNT_ROOT/boot/grub/fonts/unicode.pf2"; do
+        if [ -f "$gf" ]; then
+            if [ "$gf" != "$MNT_ROOT/boot/grub/fonts/unicode.pf2" ]; then
+                cp "$gf" "$MNT_ROOT/boot/grub/fonts/unicode.pf2" 2>/dev/null || true
+            fi
+            log_ok "Verified GRUB Unicode font in PUREROOT"
+            break
+        fi
+    done
     
     umount "$MNT_ROOT"
 else
@@ -367,6 +445,7 @@ echo -e "${C_GREEN}${C_BOLD}====================================================
 echo -e "  * ${C_BOLD}UEFI Boot Loop Fixed${C_RESET}     : fbx64.efi removed (boots straight to GRUB)"
 echo -e "  * ${C_BOLD}GRUB Symlinks Fixed${C_RESET}      : /boot/vmlinuz -> actual kernel"
 echo -e "  * ${C_BOLD}AO Support Installed${C_RESET}     : runner.sh updated (O0, O1, O2, O3, Ofast, all)"
+echo -e "  * ${C_BOLD}Cyrillic Console Ready${C_RESET}   : kbd/console-setup (CyrSlav-Fixed16) & ru_RU.UTF-8 verified"
 echo -e "  * ${C_BOLD}Lab Benchmarks Ready${C_RESET}     : base vs opt matrix, puretest-hw profile, windows.h shim"
 echo -e "  * ${C_BOLD}Tests Synchronized${C_RESET}       : latest C++ test sources updated"
 echo

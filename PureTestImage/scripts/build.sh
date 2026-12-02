@@ -172,6 +172,8 @@ echo "  Boot symlinks: /boot/vmlinuz -> $KERNEL_IMG, /boot/initrd.img -> $INITRD
 
 step "Install overlay (harness, fstab, systemd unit, rescue tools)"
 rsync -a "$REPO_ROOT/board/overlay/" "$TMP/root/"
+rm -f "$TMP/root/etc/console-setup/cached_"* 2>/dev/null || true
+chroot "$TMP/root" setupcon --save-only 2>/dev/null || true
 chmod +x "$TMP/root/opt/puretest/runner.sh" 2>/dev/null || true
 chmod +x "$TMP/root/usr/local/bin/"* 2>/dev/null || true
 
